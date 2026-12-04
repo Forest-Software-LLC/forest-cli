@@ -85,34 +85,68 @@ pub fn publish_preflight(cwd: &Path, forest_json: &mut Value, interactive: bool)
             "Couldn't find the root module (init.luau or init.lua). Set \"root\" in forest.json to its path, e.g. \"src/init.luau\"."
         );
     }
-    if !init_lua_path.exists() {
+    // As written (declared or typed), for the error.
+    let shown_root = if init_lua_path.exists() {
+        declared_root.unwrap_or_else(|| init_lua_path.to_string_lossy().into_owned())
+    } else {
         if declared_root.is_none() {
             warn("Failed to resolve root for init.luau/init.lua");
         }
         let cwd_owned = cwd.to_path_buf();
-        let target_root: String = Input::with_theme(&ColorfulTheme::default())
+        let typed: String = Input::with_theme(&ColorfulTheme::default())
             .with_prompt("Root file (init.luau or init.lua) not found. Please provide the relative path to your root file. (e.g. src/init.luau)")
             .validate_with(move |input: &String| {
+                let path = cwd_owned.join(input);
                 if input.is_empty() {
                     Err(anyhow::anyhow!("Path cannot be empty"))
-                } else if fs::metadata(cwd_owned.join(input)).is_ok() {
-                    Ok(())
-                } else {
+                } else if fs::metadata(&path).is_err() {
                     Err(anyhow::anyhow!("File does not exist at the provided path"))
+                } else if package_root(&cwd_owned, &path).is_none() {
+                    Err(anyhow::anyhow!("File is outside the package folder"))
+                } else {
+                    Ok(())
                 }
             })
             .interact_text()?;
+        init_lua_path = cwd.join(&typed);
+        typed
+    };
 
-        // Forward slashes always: a backslash root published from Windows
-        // never prefix-matches on extraction elsewhere (see extract.rs).
-        forest_json["root"] = Value::String(target_root.replace('\\', "/"));
-    } else {
-        forest_json["root"] = Value::String(
-            init_lua_path.strip_prefix(cwd).unwrap().to_string_lossy().replace('\\', "/"),
-        );
-    }
+    let root = package_root(cwd, &init_lua_path).ok_or_else(|| outside_package(&shown_root))?;
+    forest_json["root"] = Value::String(root);
 
     Ok(Preflight::Continue)
+}
+
+/// The root file at `path` as forest.json's `root`: relative to `cwd`, with
+/// forward slashes, since a backslash root never prefix-matches on
+/// extraction elsewhere (see extract.rs). None when it's outside `cwd`.
+fn package_root(cwd: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(cwd).map(Path::to_path_buf).ok().or_else(|| {
+        // Another spelling of the package folder: a symlink, drive letter case.
+        Some(path.canonicalize().ok()?.strip_prefix(cwd.canonicalize().ok()?).ok()?.to_path_buf())
+    })?;
+    root_parts(&relative.to_string_lossy()).map(|parts| parts.join("/"))
+}
+
+/// A root's path segments. None for a root outside the package folder.
+fn root_parts(root: &str) -> Option<Vec<String>> {
+    let root = root.replace('\\', "/");
+    Path::new(&root)
+        .components()
+        .filter(|component| *component != Component::CurDir)
+        .map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn outside_package(root: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "forest.json root \"{}\" is outside the package folder. Move the root module inside the folder that holds forest.json and point \"root\" at it.",
+        root.replace('\\', "/")
+    )
 }
 
 /// A nested root's folder (`src/init.luau` -> `src`), all of the package
@@ -122,18 +156,7 @@ pub fn content_dir(forest_json: &Value) -> Result<Option<String>> {
     let Some(root) = forest_json["root"].as_str() else {
         return Ok(None);
     };
-    let root = root.replace('\\', "/");
-    let mut parts = Vec::new();
-    for component in Path::new(&root).components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
-            Component::CurDir => {}
-            _ => anyhow::bail!(
-                "forest.json root \"{}\" is outside the package folder. Move the root module inside the folder that holds forest.json and point \"root\" at it.",
-                root
-            ),
-        }
-    }
+    let mut parts = root_parts(root).ok_or_else(|| outside_package(root))?;
     parts.pop(); // the root file itself
     Ok((!parts.is_empty()).then(|| parts.join("/")))
 }
@@ -219,6 +242,47 @@ mod tests {
         assert_eq!(dir("init.luau").unwrap(), None);
         assert_eq!(dir("./ProfileStore.luau").unwrap(), None);
         assert_eq!(content_dir(&serde_json::json!({})).unwrap(), None);
+    }
+
+    #[test]
+    fn preflight_refuses_a_root_outside_the_package() {
+        let base = std::env::temp_dir().join(format!("forest-preflight-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pkg = base.join("pkg");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        std::fs::write(pkg.join("src/init.luau"), "return {}").unwrap();
+        std::fs::write(base.join("other/init.luau"), "return {}").unwrap();
+
+        // The files exist, so interactive runs never reach the prompt.
+        let absolute = base.join("other/init.luau").to_string_lossy().replace('\\', "/");
+        for root in [absolute.as_str(), "../other/init.luau", "src/../../other/init.luau"] {
+            for interactive in [false, true] {
+                let mut manifest = serde_json::json!({ "root": root });
+                let err = match publish_preflight(&pkg, &mut manifest, interactive) {
+                    Err(e) => e.to_string(),
+                    Ok(_) => panic!("{root} must be rejected (interactive: {interactive})"),
+                };
+                let headline = format!("forest.json root \"{root}\" is outside the package folder.");
+                assert!(err.starts_with(&headline), "{err}");
+            }
+        }
+
+        // Inside the package, any spelling is written back relative.
+        let absolute_inside = pkg.join("src/init.luau").to_string_lossy().into_owned();
+        let mut inside = vec![absolute_inside, "./src/init.luau".to_string()];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&pkg, base.join("alias")).unwrap();
+            inside.push(base.join("alias/src/init.luau").to_string_lossy().into_owned());
+        }
+        for root in inside {
+            let mut manifest = serde_json::json!({ "root": root });
+            assert!(publish_preflight(&pkg, &mut manifest, false).is_ok(), "{root}");
+            assert_eq!(manifest["root"], "src/init.luau", "{root}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
