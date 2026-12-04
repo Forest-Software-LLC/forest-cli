@@ -31,6 +31,12 @@ pub fn get_mit_license_text(copyright_holder: &str) -> String {
         .replace("{HOLDER}", copyright_holder)
 }
 
+/// Position of `name` in the license file candidates, case-insensitive.
+/// Lower wins when a package has several.
+pub fn license_file_rank(name: &str) -> Option<usize> {
+    LICENSE_CANDIDATES.iter().position(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
 /// The package's license file, matched case-insensitively (`License.md`,
 /// `license`) the way the gateway does, so a Linux publish finds the same
 /// file Windows and macOS do. Candidate order breaks ties.

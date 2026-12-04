@@ -309,6 +309,16 @@ impl Platform {
         }
     }
 
+    /// The folder holding everything the package installs, when narrower
+    /// than the package dir; publish packs nothing else from the source.
+    /// Roblox: a nested root's folder. UEFN: None. Runs after preflight.
+    pub fn publish_content_dir(&self, forest_json: &Value) -> Result<Option<String>> {
+        match self {
+            Platform::Roblox => crate::roblox::publish::content_dir(forest_json),
+            Platform::Uefn => Ok(None),
+        }
+    }
+
     /// Pre-pack warnings for files the registry will reject.
     pub fn prepack_warnings(&self, cwd: &Path, matcher: &Gitignore) -> Vec<String> {
         match self {

@@ -8,7 +8,7 @@ use flate2::{write::GzEncoder, Compression};
 use tar::Builder;
 use reqwest::{multipart::{Form, Part}, StatusCode};
 
-use crate::license_helper::{get_mit_license_text, detect_license, sanitize_spdx};
+use crate::license_helper::{get_mit_license_text, detect_license, license_file_rank, sanitize_spdx};
 use crate::platform::{Platform, Preflight};
 use crate::{http::{self, api_request, packages_api_request}, message::{fail, warn, info}};
 use crate::message::{Message, MessageType};
@@ -65,15 +65,16 @@ fn bump_version(current_version: &str, field: usize) -> String {
     }
 }
 
+/// README.md in any casing (readme.md, Readme.md, etc).
+fn is_readme_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("README.md")
+}
+
 /// Find README.md in any casing (readme.md, Readme.md, etc).
 fn find_readme(directory: &Path) -> Option<std::path::PathBuf> {
     fs::read_dir(directory).ok()?.flatten().find_map(|entry| {
         let path = entry.path();
-        let is_readme = path.is_file()
-            && entry
-                .file_name()
-                .to_str()
-                .map_or(false, |n| n.eq_ignore_ascii_case("README.md"));
+        let is_readme = path.is_file() && entry.file_name().to_str().map_or(false, is_readme_name);
         is_readme.then_some(path)
     })
 }
@@ -149,9 +150,54 @@ impl ForcedExcludes {
     }
 }
 
+/// Limits a publish to the platform's content dir (the whole package dir
+/// when there is none) plus forest.json, the license file and README.md at
+/// the top. Case-insensitive, like the forced excludes.
+struct PackScope {
+    content_dir: Option<Vec<String>>,
+}
+
+impl PackScope {
+    fn new(content_dir: Option<&str>) -> Self {
+        let content_dir = content_dir.map(|dir| {
+            dir.split('/').filter(|part| !part.is_empty()).map(str::to_ascii_lowercase).collect()
+        });
+        PackScope { content_dir }
+    }
+
+    /// Whether the walk may enter (`is_dir`) or pack `rel`.
+    fn admits(&self, rel: &Path, is_dir: bool) -> bool {
+        let Some(content) = &self.content_dir else {
+            return true;
+        };
+        let parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        if parts.starts_with(content) {
+            return true;
+        }
+        if is_dir {
+            // An ancestor of the content dir: walked through, never packed from.
+            return content.starts_with(&parts);
+        }
+        match parts.as_slice() {
+            [name] => {
+                name == "forest.json" || is_readme_name(name) || license_file_rank(name).is_some()
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Create a gzipped tarball in-memory of the directory, honoring .gitignore /
 /// .forestignore and skipping dotfiles/dot-directories by default.
-fn create_tarball_buffer(dir: &Path, matcher: &Gitignore, forced: &ForcedExcludes) -> Result<Vec<u8>> {
+fn create_tarball_buffer(
+    dir: &Path,
+    matcher: &Gitignore,
+    forced: &ForcedExcludes,
+    scope: &PackScope,
+) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     {
         let enc = GzEncoder::new(&mut buf, Compression::default());
@@ -177,7 +223,7 @@ fn create_tarball_buffer(dir: &Path, matcher: &Gitignore, forced: &ForcedExclude
                 return false;
             }
             let is_dir = e.file_type().is_dir();
-            if forced.matches(rel, is_dir) {
+            if forced.matches(rel, is_dir) || !scope.admits(rel, is_dir) {
                 return false;
             }
             // if the matcher says “ignore this dir”, return false to prune
@@ -303,6 +349,8 @@ pub async fn publish_command(yes: bool) -> Result<()> {
     // `root`. Extra mounts only ever serve this project (the registry
     // strips the field), like overrides and excludes.
     let mounts = crate::mounts::project_mounts(&forest_json, platform)?;
+    // Settled before any prompt: a root outside the package fails here.
+    let content_dir = platform.publish_content_dir(&forest_json)?;
     let extra = mounts.len() - 1;
     if extra > 0 {
         crate::message::warn(&format!(
@@ -699,9 +747,10 @@ pub async fn publish_command(yes: bool) -> Result<()> {
     let mut msg = Message::new("Got manifest, preparing tarball...");
 
     // Prepare tarball. Platform-mandated exclusions (Roblox: every mount +
-    // forest-lock.json when deps are declared) ride along here.
+    // forest-lock.json when deps are declared) and content scope ride along.
     let matcher = load_forest_ignore(&cwd);
     let forced = ForcedExcludes::new(&platform.publish_ignores(&mounts));
+    let scope = PackScope::new(content_dir.as_deref());
 
     // Platform pre-pack lint: the gateway hard-rejects these files, but
     // warning BEFORE the upload is the better error location.
@@ -709,7 +758,7 @@ pub async fn publish_command(yes: bool) -> Result<()> {
         msg.emit(MessageType::Warn, &warning);
     }
 
-    let tar_buf = create_tarball_buffer(&cwd, &matcher, &forced)
+    let tar_buf = create_tarball_buffer(&cwd, &matcher, &forced, &scope)
         .context("Failed to create package tarball")?;
 
     let file_size_bytes = tar_buf.len();
@@ -956,10 +1005,14 @@ fn public_license_file_required() -> String {
 mod tests {
     use super::*;
 
-    fn tarball_entries(dir: &Path, forced: &[String]) -> Vec<String> {
+    fn tarball(dir: &Path, forced: &[String], content_dir: Option<&str>) -> Vec<u8> {
         let matcher = load_forest_ignore(dir);
-        let buf = create_tarball_buffer(dir, &matcher, &ForcedExcludes::new(forced)).unwrap();
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(buf.as_slice()));
+        let scope = PackScope::new(content_dir);
+        create_tarball_buffer(dir, &matcher, &ForcedExcludes::new(forced), &scope).unwrap()
+    }
+
+    fn entries_of(buf: &[u8]) -> Vec<String> {
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(buf));
         let mut entries: Vec<String> = archive
             .entries()
             .unwrap()
@@ -967,6 +1020,27 @@ mod tests {
             .collect();
         entries.sort();
         entries
+    }
+
+    fn tarball_entries(dir: &Path, forced: &[String]) -> Vec<String> {
+        entries_of(&tarball(dir, forced, None))
+    }
+
+    /// Packs a Roblox manifest the way publish_command does.
+    fn roblox_pack(dir: &Path, manifest: &Value) -> Vec<u8> {
+        let mounts = crate::mounts::project_mounts(manifest, Platform::Roblox).unwrap();
+        let forced = Platform::Roblox.publish_ignores(&mounts);
+        let content_dir = Platform::Roblox.publish_content_dir(manifest).unwrap();
+        tarball(dir, &forced, content_dir.as_deref())
+    }
+
+    fn write_files(base: &Path, files: &[(&str, &str)]) {
+        let _ = fs::remove_dir_all(base);
+        for (rel, content) in files {
+            let path = base.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
     }
 
     fn published(list: &[&str]) -> Vec<String> {
@@ -1129,10 +1203,8 @@ mod tests {
             "dependencies": { "acme/dep": "^1.0.0" },
             "root": "src/init.luau"
         });
-        let mounts = crate::mounts::project_mounts(&manifest, Platform::Roblox).unwrap();
-        let forced = crate::roblox::publish::publish_ignores(&mounts);
         assert_eq!(
-            tarball_entries(&base, &forced),
+            entries_of(&roblox_pack(&base, &manifest)),
             vec!["forest.json", "src/init.luau"]
         );
 
@@ -1153,13 +1225,140 @@ mod tests {
             "root": "src/init.luau",
             "mounts": { "src/DevPackages": { "dependencies": { "roblox/testez": "^0.4.0" } } }
         });
-        let mounts = crate::mounts::project_mounts(&manifest, Platform::Roblox).unwrap();
-        let forced = crate::roblox::publish::publish_ignores(&mounts);
         assert_eq!(
-            tarball_entries(&base, &forced),
+            entries_of(&roblox_pack(&base, &manifest)),
             vec!["forest.json", "src/init.luau"]
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pack_scope_admits_the_content_dir_its_ancestors_and_top_level_metadata() {
+        let scope = PackScope::new(Some("lib/src"));
+        // Ancestors are walked through, never packed from.
+        assert!(scope.admits(Path::new("lib"), true));
+        assert!(!scope.admits(Path::new("lib/Old.luau"), false));
+        assert!(scope.admits(Path::new("lib/src"), true));
+        assert!(scope.admits(Path::new("lib/src/Util/Helper.luau"), false));
+        // Case-insensitive, like the forced excludes; whole components only.
+        assert!(scope.admits(Path::new("Lib/SRC/init.luau"), false));
+        assert!(!scope.admits(Path::new("lib/srcx"), true));
+        assert!(!scope.admits(Path::new("tests"), true));
+        // The top-level files publish reads itself, in any accepted spelling.
+        for meta in ["forest.json", "README.md", "readme.md", "LICENSE", "License.md", "COPYING.txt"] {
+            assert!(scope.admits(Path::new(meta), false), "{meta} must be packed");
+        }
+        assert!(!scope.admits(Path::new("wally.toml"), false));
+        assert!(!scope.admits(Path::new("default.project.json"), false));
+        assert!(!scope.admits(Path::new("docs/README.md"), false));
+        assert!(!scope.admits(Path::new("LICENSE"), true), "a folder named LICENSE is not a license file");
+        // No content dir: everything.
+        assert!(PackScope::new(None).admits(Path::new("tests/x.spec.luau"), false));
+    }
+
+    #[test]
+    fn nested_root_packs_only_its_folder_and_top_level_metadata() {
+        let base = std::env::temp_dir().join(format!("forest-publish-scope-{}", std::process::id()));
+        write_files(&base, &[
+            ("forest.json", "{}"),
+            ("README.md", "# Roads"),
+            ("LICENSE.md", "MIT"),
+            ("COPYING", "MIT"),
+            ("wally.toml", "[package]"),
+            ("default.project.json", "{}"),
+            ("notes.txt", "private notes"),
+            ("place.rbxl", "binary place"),
+            ("tests/init.spec.luau", "return {}"),
+            ("docs/README.md", "# Docs"),
+            ("src/init.luau", "return {}"),
+            ("src/Util/Helper.luau", "return {}"),
+            // The ignore files still apply inside the root's folder.
+            ("src/Scratch/x.luau", "return {}"),
+            (".forestignore", "src/Scratch/\n"),
+        ]);
+
+        let manifest = serde_json::json!({ "dependencies": {}, "root": "src/init.luau" });
+        assert_eq!(
+            entries_of(&roblox_pack(&base, &manifest)),
+            vec!["COPYING", "LICENSE.md", "README.md", "forest.json", "src/Util/Helper.luau", "src/init.luau"]
+        );
+
+        // A top-level root installs the whole archive, so the whole dir ships.
+        fs::rename(base.join("src").join("init.luau"), base.join("init.luau")).unwrap();
+        let manifest = serde_json::json!({ "dependencies": {}, "root": "init.luau" });
+        let entries = entries_of(&roblox_pack(&base, &manifest));
+        for packed in ["init.luau", "tests/init.spec.luau", "wally.toml", "src/Util/Helper.luau"] {
+            assert!(entries.contains(&packed.to_string()), "{packed} missing from {entries:?}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Reads every installed file as (relative path, contents), sorted.
+    fn installed_tree(out: &Path) -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = WalkDir::new(out)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .map(|e| {
+                let rel = e.path().strip_prefix(out).unwrap().to_string_lossy().replace('\\', "/");
+                (rel, fs::read_to_string(e.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn narrowed_tarball_installs_the_same_tree_as_the_whole_dir() {
+        // Install extracts nothing outside the root's folder but the license,
+        // so the narrowed tarball must install the same tree.
+        use crate::cache::TarballCache;
+        use crate::fetch_and_extract::test_util::temp_out_dir;
+        use crate::utils::sha256_hex;
+
+        let base = std::env::temp_dir().join(format!("forest-publish-same-tree-{}", std::process::id()));
+        write_files(&base, &[
+            ("forest.json", "{}"),
+            ("README.md", "# Roads"),
+            ("License.md", "MIT License text"),
+            ("wally.toml", "[package]"),
+            ("default.project.json", "{}"),
+            ("tests/init.spec.luau", "return {}"),
+            ("src/init.luau", "return {} -- root"),
+            ("src/Util/Helper.luau", "return {} -- helper"),
+            ("src/Runner.server.luau", "print('runner')"),
+        ]);
+        let manifest = serde_json::json!({ "dependencies": {}, "root": "src/init.luau" });
+
+        let whole = tarball(&base, &[], None);
+        let narrowed = roblox_pack(&base, &manifest);
+        assert!(entries_of(&whole).contains(&"tests/init.spec.luau".to_string()));
+        assert!(!entries_of(&narrowed).contains(&"tests/init.spec.luau".to_string()));
+
+        let cache_dir = temp_out_dir("same-tree-cache");
+        let cache = TarballCache::open_at(cache_dir.clone()).unwrap();
+        let install = |tgz: &[u8], tag: &str| {
+            let hash = sha256_hex(tgz);
+            cache.store(&hash, tgz);
+            let out = temp_out_dir(tag);
+            // Port 1 never answers: the bytes come from the cache.
+            crate::roblox::extract::fetch_and_extract(
+                "http://127.0.0.1:1/never.tgz", &hash, &out, "src/init.luau", &|_| {}, Some(&cache),
+            )
+            .unwrap();
+            let tree = installed_tree(&out);
+            let _ = fs::remove_dir_all(&out);
+            tree
+        };
+
+        let from_whole = install(&whole, "same-tree-whole");
+        assert_eq!(from_whole, install(&narrowed, "same-tree-narrowed"));
+        // And the license travels with the code, whatever its spelling.
+        assert!(from_whole.contains(&("LICENSE".to_string(), "MIT License text".to_string())));
+
+        let _ = fs::remove_dir_all(&cache_dir);
         let _ = fs::remove_dir_all(&base);
     }
 }
