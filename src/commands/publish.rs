@@ -349,7 +349,7 @@ pub async fn publish_command(yes: bool) -> Result<()> {
     // `root`. Extra mounts only ever serve this project (the registry
     // strips the field), like overrides and excludes.
     let mounts = crate::mounts::project_mounts(&forest_json, platform)?;
-    // Settled before any prompt: a root outside the package fails here.
+    // Settled before any prompt.
     let content_dir = platform.publish_content_dir(&forest_json)?;
     let extra = mounts.len() - 1;
     if extra > 0 {
