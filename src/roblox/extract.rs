@@ -1,7 +1,8 @@
 //! Roblox tarball extraction: Rojo folder-module semantics. The archive root
 //! (the package's declared init file) picks the source directory, the root
 //! file is renamed to `init.<ext>` so the installed folder is requirable,
-//! and a top-level LICENSE is hoisted. Trusted-byte acquisition (cache /
+//! and a nested root's top-level license file (any spelling publish
+//! accepts) is hoisted in as `LICENSE`. Trusted-byte acquisition (cache /
 //! download / hash gate) is shared core (src/fetch_and_extract.rs).
 //!
 //! Runnable script sources (`*.server.lua(u)` / `*.client.lua(u)`, and
@@ -17,6 +18,7 @@ use tar::Archive;
 
 use crate::cache::TarballCache;
 use crate::fetch_and_extract::{obtain_verified_bytes, OnBytes};
+use crate::license_helper::license_file_rank;
 
 /// Suffixes Rojo syncs as Script/LocalScript instances.
 const RUNNABLE_SUFFIXES: [&str; 4] = [
@@ -116,6 +118,10 @@ fn extract_tgz(bytes: Vec<u8>, out_dir: &Path, archive_root: &str) -> Result<Ext
     let mut archive = Archive::new(decompressor);
     let entries = archive.entries().context("Failed to read archive entries")?;
     let mut report = ExtractReport::default();
+    // Best-ranked top-level license file, and whether the root's folder
+    // ships its own (which wins).
+    let mut hoisted_license: Option<(usize, Vec<u8>)> = None;
+    let mut root_folder_license = false;
 
     for entry in entries {
         let mut entry = entry.context("Failed to read a tar entry")?;
@@ -150,19 +156,28 @@ fn extract_tgz(bytes: Vec<u8>, out_dir: &Path, archive_root: &str) -> Result<Ext
             .unwrap_or(false)
             && entry_path != root_path;
 
-        // Detect a top-level LICENSE
-        let is_top_level = entry_path.components().count() == 1;
-        let is_license = is_top_level
-            && entry_path
+        // A nested root installs only its folder, so the top-level license
+        // file (any accepted spelling) is hoisted in as extension-less
+        // `LICENSE`, which Rojo doesn't sync. Written after the loop so
+        // archive order can't pick the winner.
+        let license_rank = match root_dir {
+            Some(_) if entry_path.components().count() == 1 => entry_path
                 .file_name()
                 .and_then(|s| s.to_str())
-                .map(|s| s == "LICENSE")
-                .unwrap_or(false);
+                .and_then(license_file_rank),
+            _ => None,
+        };
+        if let Some(rank) = license_rank {
+            if entry_type.is_file() && hoisted_license.as_ref().map_or(true, |(best, _)| rank < *best) {
+                let mut text = Vec::new();
+                entry.read_to_end(&mut text).context("Failed to read the package's license file")?;
+                hoisted_license = Some((rank, text));
+            }
+            continue;
+        }
 
         // Decide output destination or skip
-        let dest: Option<std::path::PathBuf> = if is_license {
-            Some(out_dir.join("LICENSE"))
-        } else if let Some(dir) = root_dir {
+        let dest: Option<std::path::PathBuf> = if let Some(dir) = root_dir {
             // Folder-module case → extract the whole source directory (init file plus
             // all sibling .lua/.luau files and nested folders), stripping its prefix.
             if entry_path.starts_with(dir) && entry_path.as_path() != dir {
@@ -205,6 +220,11 @@ fn extract_tgz(bytes: Vec<u8>, out_dir: &Path, archive_root: &str) -> Result<Ext
         };
 
         if let Some(dest_path) = dest {
+            let lands_at_top = dest_path.parent() == Some(out_dir);
+            if entry_type.is_file() && lands_at_top {
+                let name = dest_path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+                root_folder_license |= license_file_rank(name).is_some();
+            }
             if entry_type.is_dir() {
                 fs::create_dir_all(&dest_path)
                     .with_context(|| format!("Failed to create dir {}", dest_path.display()))?;
@@ -243,6 +263,13 @@ fn extract_tgz(bytes: Vec<u8>, out_dir: &Path, archive_root: &str) -> Result<Ext
                 continue;
             }
         }
+    }
+
+    if let Some((_, text)) = hoisted_license.filter(|_| !root_folder_license) {
+        fs::create_dir_all(out_dir)
+            .with_context(|| format!("Failed to create dir {}", out_dir.display()))?;
+        fs::write(out_dir.join("LICENSE"), text)
+            .with_context(|| format!("Failed to write {}", out_dir.join("LICENSE").display()))?;
     }
 
     report.script_sources.sort();
@@ -301,6 +328,71 @@ mod tests {
         assert_eq!(fs::read_to_string(out.join("init.lua")).unwrap(), "return {} -- root");
         assert_eq!(fs::read_to_string(out.join("Helper.lua")).unwrap(), "return {} -- helper");
         assert!(!out.join("Module.lua").exists(), "root file must be renamed, not duplicated");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    fn extract_entries(entries: &[(&str, &str)], root: &str, tag: &str) -> std::path::PathBuf {
+        let tgz = make_tgz_with(entries);
+        let hash = sha256_hex(&tgz);
+        let url = serve_once(tgz);
+        let out = temp_out_dir(tag);
+        fetch_and_extract(&url, &hash, &out, root, &|_| {}, None).unwrap();
+        out
+    }
+
+    #[test]
+    fn nested_root_hoists_any_license_spelling_as_license() {
+        for (name, tag) in [("LICENSE", "lic-plain"), ("License.md", "lic-md"), ("COPYING", "lic-copying")] {
+            let out = extract_entries(&[(name, "MIT text"), ("src/init.luau", "return {}")], "src/init.luau", tag);
+            assert_eq!(fs::read_to_string(out.join("LICENSE")).unwrap(), "MIT text", "{name}");
+            let installed: Vec<String> = fs::read_dir(&out).unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(installed.len(), 2, "{name}: only init.luau + LICENSE, got {installed:?}");
+            let _ = fs::remove_dir_all(&out);
+        }
+    }
+
+    #[test]
+    fn hoisted_license_follows_candidate_order_whatever_the_archive_order() {
+        // LICENSE.txt outranks COPYING even though it comes later.
+        let out = extract_entries(
+            &[("COPYING", "copying"), ("LICENSE.txt", "txt"), ("src/init.luau", "return {}")],
+            "src/init.luau",
+            "lic-rank",
+        );
+        assert_eq!(fs::read_to_string(out.join("LICENSE")).unwrap(), "txt");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn a_license_in_the_root_folder_beats_the_top_level_one() {
+        // The root's own license wins even when the top-level one comes last.
+        let out = extract_entries(
+            &[("src/init.luau", "return {}"), ("src/LICENSE", "own"), ("LICENSE", "top")],
+            "src/init.luau",
+            "lic-own",
+        );
+        assert_eq!(fs::read_to_string(out.join("LICENSE")).unwrap(), "own");
+        let _ = fs::remove_dir_all(&out);
+
+        // Any spelling counts as the root's own: no second license file.
+        let out = extract_entries(
+            &[("LICENSE", "top"), ("src/init.luau", "return {}"), ("src/LICENSE.md", "own")],
+            "src/init.luau",
+            "lic-own-md",
+        );
+        assert_eq!(fs::read_to_string(out.join("LICENSE.md")).unwrap(), "own");
+        assert!(!out.join("LICENSE").exists());
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn top_level_root_keeps_license_files_as_packaged() {
+        // The whole archive installs as-is: nothing to hoist, nothing renamed.
+        let out = extract_entries(&[("init.luau", "return {}"), ("LICENSE.txt", "txt")], "init.luau", "lic-top");
+        assert_eq!(fs::read_to_string(out.join("LICENSE.txt")).unwrap(), "txt");
+        assert!(!out.join("LICENSE").exists());
         let _ = fs::remove_dir_all(&out);
     }
 

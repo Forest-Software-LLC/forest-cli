@@ -74,6 +74,7 @@ Luau is, the change is in the wrong place.
 | `default_mount_path` / `supports_mounts` / `set_default_mount_name` | Where top-level `dependencies` install (Roblox: next to the root file; UEFN: the shared mount), whether extra mounts exist (Roblox only), and renaming the default one (`packagesDir`) |
 | `remove_mount_dir` / `move_mount_dir` / `foreign_mount_entries` | `forest mount`'s folder operations and its check for files no package manager put in a folder |
 | `publish_ignores` | Paths force-excluded from the tarball (Roblox: every mount + the lockfile) |
+| `publish_content_dir` | The folder a publish packs, when narrower than the package dir (Roblox: a nested root's folder, plus forest.json/license/README at the top; UEFN: none, the whole dir installs) |
 | `resolution_roots` | What dependency resolution runs against. Roblox: the invoking manifest. UEFN: the WORKSPACE (project manifest + every authored package's manifest, constraints ANDed) — so installs land at the shared mount and one lockfile (Content/forest-lock.json) governs, no matter where install runs from |
 | `publish_preflight` | Entry-point resolution (Roblox) / name + compat checks (UEFN) |
 | `validate_package_name` | Naming rules for new packages |

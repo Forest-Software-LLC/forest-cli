@@ -5,7 +5,7 @@ use anyhow::Result;
 use dialoguer::{theme::ColorfulTheme, Input};
 use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::message::warn;
 use crate::mounts::Mount;
@@ -115,6 +115,29 @@ pub fn publish_preflight(cwd: &Path, forest_json: &mut Value, interactive: bool)
     Ok(Preflight::Continue)
 }
 
+/// A nested root's folder (`src/init.luau` -> `src`), all of the package
+/// install extracts. None for a top-level root. A root outside the package
+/// folder is an error.
+pub fn content_dir(forest_json: &Value) -> Result<Option<String>> {
+    let Some(root) = forest_json["root"].as_str() else {
+        return Ok(None);
+    };
+    let root = root.replace('\\', "/");
+    let mut parts = Vec::new();
+    for component in Path::new(&root).components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => anyhow::bail!(
+                "forest.json root \"{}\" is outside the package folder. Move the root module inside the folder that holds forest.json and point \"root\" at it.",
+                root
+            ),
+        }
+    }
+    parts.pop(); // the root file itself
+    Ok((!parts.is_empty()).then(|| parts.join("/")))
+}
+
 /// Paths forced out of the publish tarball: when any mount declares
 /// dependencies, every mount and the lockfile are install artifacts, not
 /// package content; consumers regenerate the default mount from the
@@ -183,6 +206,27 @@ mod tests {
         assert!(validate_package_name("1thing").is_err());
         assert!(validate_package_name("_lead").is_err(), "must start with a letter");
         assert!(validate_package_name("a.b").is_err());
+    }
+
+    #[test]
+    fn content_dir_is_a_nested_roots_folder() {
+        let dir = |root: &str| content_dir(&serde_json::json!({ "root": root }));
+        assert_eq!(dir("src/init.luau").unwrap().as_deref(), Some("src"));
+        assert_eq!(dir("lib/src/Main.luau").unwrap().as_deref(), Some("lib/src"));
+        assert_eq!(dir("./src/init.luau").unwrap().as_deref(), Some("src"));
+        assert_eq!(dir("lib\\src\\init.luau").unwrap().as_deref(), Some("lib/src"), "Windows-typed root");
+        // A top-level root installs its whole archive: no narrowing.
+        assert_eq!(dir("init.luau").unwrap(), None);
+        assert_eq!(dir("./ProfileStore.luau").unwrap(), None);
+        assert_eq!(content_dir(&serde_json::json!({})).unwrap(), None);
+    }
+
+    #[test]
+    fn content_dir_refuses_a_root_outside_the_package() {
+        for root in ["../shared/init.luau", "src/../../init.luau", "/abs/src/init.luau"] {
+            let err = content_dir(&serde_json::json!({ "root": root })).unwrap_err().to_string();
+            assert!(err.contains("outside the package folder"), "{root}: {err}");
+        }
     }
 
     fn ignores(manifest: Value) -> Vec<String> {
